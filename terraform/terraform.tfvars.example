@@ -1,0 +1,8 @@
+# Copy to terraform.tfvars and edit
+region      = "ap-south-1"
+alert_email = "you@example.com"   # confirm the SNS subscription email after apply
+
+# db_multi_az       = true        # production-style; costs more
+# create_cloudtrail = true        # only if you have not created a trail in the console
+# domain_name       = "clinic.example.com"
+# hosted_zone_id    = "Z0123456789ABC"

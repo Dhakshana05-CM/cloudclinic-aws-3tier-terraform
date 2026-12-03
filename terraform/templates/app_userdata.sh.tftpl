@@ -1,0 +1,80 @@
+#!/bin/bash
+# App tier bootstrap: Java 17 + Tomcat 9 + CloudClinic JSP app
+set -euxo pipefail
+exec > >(tee /var/log/user-data.log) 2>&1
+
+dnf install -y java-17-amazon-corretto-headless amazon-cloudwatch-agent
+
+useradd -r -s /sbin/nologin tomcat || true
+mkdir -p /opt/tomcat
+cd /tmp
+curl -fsSL -o tomcat.tgz "https://archive.apache.org/dist/tomcat/tomcat-9/v${tomcat_version}/bin/apache-tomcat-${tomcat_version}.tar.gz"
+tar xzf tomcat.tgz -C /opt/tomcat --strip-components=1
+rm -rf /opt/tomcat/webapps/*
+curl -fsSL -o /opt/tomcat/lib/mysql-connector-j.jar "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/8.4.0/mysql-connector-j-8.4.0.jar"
+
+# App files from S3
+mkdir -p /opt/tomcat/webapps/ROOT
+aws s3 sync "s3://${bucket}/app/" /opt/tomcat/webapps/ROOT/ --region "${region}"
+
+# DB settings. Password is read from SSM Parameter Store, never stored in code.
+DB_PASSWORD=$(aws ssm get-parameter --name "${ssm_param}" --with-decryption --query Parameter.Value --output text --region "${region}")
+JAVA_BIN=$(readlink -f "$(which java)")
+JAVA_HOME_DIR=$(dirname "$(dirname "$JAVA_BIN")")
+
+cat > /etc/cloudclinic.env <<ENV
+JAVA_HOME=$JAVA_HOME_DIR
+CATALINA_HOME=/opt/tomcat
+CATALINA_PID=/opt/tomcat/temp/tomcat.pid
+DB_HOST=${db_host}
+DB_NAME=${db_name}
+DB_USER=${db_user}
+DB_PASSWORD=$DB_PASSWORD
+ENV
+chmod 600 /etc/cloudclinic.env
+
+chown -R tomcat:tomcat /opt/tomcat
+
+cat > /etc/systemd/system/tomcat.service <<'UNIT'
+[Unit]
+Description=Apache Tomcat (CloudClinic app tier)
+After=network.target
+
+[Service]
+Type=forking
+User=tomcat
+Group=tomcat
+EnvironmentFile=/etc/cloudclinic.env
+PIDFile=/opt/tomcat/temp/tomcat.pid
+ExecStart=/opt/tomcat/bin/startup.sh
+ExecStop=/opt/tomcat/bin/shutdown.sh
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now tomcat
+
+# CloudWatch agent: ship Tomcat logs and memory metrics
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWA'
+{
+  "agent": { "run_as_user": "root" },
+  "metrics": {
+    "append_dimensions": { "AutoScalingGroupName": "$${aws:AutoScalingGroupName}" },
+    "metrics_collected": { "mem": { "measurement": ["mem_used_percent"] } }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/opt/tomcat/logs/catalina.out", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}-catalina" },
+          { "file_path": "/opt/tomcat/logs/localhost_access_log.*.txt", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}-access" }
+        ]
+      }
+    }
+  }
+}
+CWA
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json -s

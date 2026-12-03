@@ -1,0 +1,66 @@
+#!/bin/bash
+# Web tier bootstrap: Nginx reverse proxy to the internal ALB
+set -euxo pipefail
+exec > >(tee /var/log/user-data.log) 2>&1
+
+dnf install -y nginx amazon-cloudwatch-agent
+
+cat > /etc/nginx/nginx.conf <<'NGINX'
+user nginx;
+worker_processes auto;
+error_log /var/log/nginx/error.log;
+pid /run/nginx.pid;
+
+events { worker_connections 1024; }
+
+http {
+  log_format main '$remote_addr [$time_local] "$request" $status $body_bytes_sent xff="$http_x_forwarded_for" rt=$request_time upstream=$upstream_addr';
+  access_log /var/log/nginx/access.log main;
+
+  # VPC DNS resolver so the internal ALB name is re-resolved (its IPs can change)
+  resolver 169.254.169.253 valid=30s;
+
+  server {
+    listen 80 default_server;
+
+    location = /health {
+      access_log off;
+      default_type text/plain;
+      return 200 "ok\n";
+    }
+
+    location / {
+      set $app "http://${internal_alb_dns}";
+      proxy_pass $app;
+      proxy_set_header Host $host;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      proxy_connect_timeout 5s;
+      proxy_read_timeout 30s;
+    }
+  }
+}
+NGINX
+
+systemctl enable --now nginx
+
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWA'
+{
+  "agent": { "run_as_user": "root" },
+  "metrics": {
+    "append_dimensions": { "AutoScalingGroupName": "$${aws:AutoScalingGroupName}" },
+    "metrics_collected": { "mem": { "measurement": ["mem_used_percent"] } }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/var/log/nginx/access.log", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}-access" },
+          { "file_path": "/var/log/nginx/error.log", "log_group_name": "${log_group}", "log_stream_name": "{instance_id}-error" }
+        ]
+      }
+    }
+  }
+}
+CWA
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json -s
